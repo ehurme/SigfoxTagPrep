@@ -87,6 +87,9 @@ wildcloud_quicklook <- function(
   pressure_cols <- grep("(?i)pressure",            names(dt), value = TRUE, perl = TRUE)
   temp_min_col  <- grep("(?i)min.*temp|temp.*min", names(dt), value = TRUE, perl = TRUE)
   temp_max_col  <- grep("(?i)max.*temp|temp.*max", names(dt), value = TRUE, perl = TRUE)
+  # TinyFox V13P/V14P: "Total VeDBA" = cumulative counter, "24h Active (%)" = activity
+  cum_vedba_col <- grep("(?i)^total vedba", vedba_cols, value = TRUE, perl = TRUE)[1]
+  activity_col  <- grep("(?i)active \\(%\\)",  names(dt), value = TRUE, perl = TRUE)[1]
 
   has_vedba    <- length(vedba_cols)    > 0
   has_pressure <- length(pressure_cols) > 0
@@ -177,10 +180,32 @@ wildcloud_quicklook <- function(
   )]
 
   # ── 8. VeDBA ─────────────────────────────────────────────
+  if (!is.na(cum_vedba_col)) {
+    # TinyFox cumulative counter -> mean VeDBA per hour since previous message.
+    # 0xFFFFFFFF = activation message: every sensor field is filler, position is real.
+    dt[, total_vedba := as.numeric(gsub("[^0-9.]", "", get(cum_vedba_col)))]
+    sentinel <- which(dt$total_vedba >= 4294967295)
+    if (length(sentinel) > 0) {
+      sensor_cols <- unique(c(vedba_cols, pressure_cols, temp_min_col, temp_max_col,
+                              stats::na.omit(activity_col)))
+      for (col in sensor_cols) set(dt, sentinel, col, NA)
+      dt[sentinel, total_vedba := NA_real_]
+      message(sprintf("  %d TinyFox activation message(s) (Total VeDBA = 0xFFFFFFFF): sensor values set NA",
+                      length(sentinel)))
+    }
+    dt[, vedba_diff := total_vedba - data.table::shift(total_vedba), by = device]
+    # negative diff = counter reset (tag restarted) -> NA
+    dt[, vedba_per_h := ifelse(!is.na(vedba_diff) & vedba_diff >= 0 & dt_hours > 0,
+                               vedba_diff / dt_hours, NA_real_)]
+    dt[, c(cum_vedba_col, "vedba_diff") := NULL]
+    vedba_cols <- "vedba_per_h"
+  }
   if (has_vedba) {
-    dt[, (vedba_cols) := lapply(.SD, function(x) as.numeric(gsub("[^0-9.]", "", x))),
-       .SDcols = vedba_cols]
+    if (is.na(cum_vedba_col))
+      dt[, (vedba_cols) := lapply(.SD, function(x) as.numeric(gsub("[^0-9.]", "", x))),
+         .SDcols = vedba_cols]
     dt[, vedba_sum         := rowSums(.SD, na.rm = TRUE),         .SDcols = vedba_cols]
+    if (!is.na(cum_vedba_col)) dt[, vedba_sum := vedba_per_h]  # keep NA (first msg / reset), not 0
     dt[, vedba_any_nonzero := rowSums(.SD > 0, na.rm = TRUE) > 0, .SDcols = vedba_cols]
   }
 
@@ -194,12 +219,15 @@ wildcloud_quicklook <- function(
   if (length(temp_max_col) > 0)
     dt[, (temp_max_col) := lapply(.SD, function(x) as.numeric(gsub("[^0-9.-]", "", x))),
        .SDcols = temp_max_col]
+  if (!is.na(activity_col))
+    dt[, activity_pct := as.numeric(gsub("[^0-9.]", "", get(activity_col)))]
 
   # ── 9b. Nightly flight-time summary ───────────────────────
   # Flags each VeDBA sub-window observation as "flying" when above threshold,
   # then sums flying time (in hours) within each device's sunset->sunrise window.
   night_activity_dt <- NULL
-  if (has_vedba && length(vedba_cols) > 0) {
+  # skipped for TinyFox counter: one burst/day can't resolve flight time; use 24h Active (%)
+  if (has_vedba && length(vedba_cols) > 0 && is.na(cum_vedba_col)) {
     vedba_long_all <- build_vedba_long(dt, vedba_cols, msg_interval_min)
 
     threshold_used <- if (!is.null(vedba_threshold)) {
@@ -239,6 +267,7 @@ wildcloud_quicklook <- function(
   # ── 10. Per-device summary ────────────────────────────────
   agg_cols <- c("step_dist_m", "speed_ms")
   if (has_vedba) agg_cols <- c(agg_cols, "vedba_sum")
+  if (!is.na(activity_col)) agg_cols <- c(agg_cols, "activity_pct")
   summary_dt <- dt[coord_ok == TRUE, {
     out <- list(n_fixes = .N)
     for (col in agg_cols) {
@@ -256,6 +285,8 @@ wildcloud_quicklook <- function(
     dt, has_vedba, has_pressure, has_temp,
     vedba_cols, pressure_cols, temp_min_col, temp_max_col,
     night_activity    = night_activity_dt,
+    vedba_is_rate     = !is.na(cum_vedba_col),
+    has_activity      = !is.na(activity_col),
     gap_hours         = gap_hours,
     msg_interval_min  = msg_interval_min,
     plot_daily        = plot_daily,
@@ -375,6 +406,8 @@ make_diagnostic_plots <- function(
     dt, has_vedba, has_pressure, has_temp,
     vedba_cols, pressure_cols, temp_min_col, temp_max_col,
     night_activity  = NULL,
+    vedba_is_rate   = FALSE,     # TRUE = vedba_cols is TinyFox counter rate (per hour)
+    has_activity    = FALSE,     # TRUE = dt has activity_pct (TinyFox 24h Active %)
     gap_hours       = 3,
     msg_interval_min = 60,
     plot_daily      = TRUE,
@@ -401,6 +434,7 @@ make_diagnostic_plots <- function(
     )
 
   x_datetime <- scale_x_datetime(date_labels = "%b %d", date_breaks = "1 week")
+  vedba_ylab <- if (vedba_is_rate) "VeDBA per hour (Total VeDBA increase)" else "VeDBA (m/s²)"
 
   # ── ISA pressure -> altitude ──────────────────────────────
   pressure_to_altitude_m <- function(p_mbar) {
@@ -460,7 +494,10 @@ make_diagnostic_plots <- function(
   # extra_theme: optional theme additions (e.g. legend.position = "right").
   make_pages <- function(base_plot, label, extra_theme = NULL) {
     n_devices_local <- dplyr::n_distinct(base_plot$data$device)
-    n_pages_local   <- max(1L, ceiling(n_devices_local / facets_per_page))
+    if (n_devices_local == 0) return(list())
+    # page size = actual grid slots (ncol x nrow), not facets_per_page, else trailing empty pages
+    nrow_fac        <- ceiling(facets_per_page / ncol_fac)
+    n_pages_local   <- ceiling(n_devices_local / (ncol_fac * nrow_fac))
     page_list <- vector("list", n_pages_local)
     for (pg in seq_len(n_pages_local)) {
       p <- base_plot +
@@ -468,7 +505,7 @@ make_diagnostic_plots <- function(
           ~device,
           scales   = y_scales,
           ncol     = ncol_fac,
-          nrow     = ceiling(facets_per_page / ncol_fac),
+          nrow     = nrow_fac,
           page     = pg
         )
       if (!is.null(extra_theme)) p <- p + extra_theme
@@ -518,7 +555,24 @@ make_diagnostic_plots <- function(
         geom_point(size = 1.5) +
         x_datetime +
         labs(title = "Mean daily VeDBA activity per tag",
-             x = NULL, y = "Mean VeDBA sum (m/s\u00b2)") +
+             x = NULL, y = paste("Mean", vedba_ylab)) +
+        theme_bat
+    }
+
+    # \u2500\u2500 P2b: Daily mean 24h activity (TinyFox) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+    if (has_activity) {
+      act_daily <- dt[!is.na(activity_pct), .(
+        mean_activity = mean(activity_pct)
+      ), by = .(device, date)]
+      act_daily[, obs_time := as.POSIXct(date, tz = "UTC")]
+
+      plots$daily_activity <-
+        ggplot(act_daily, aes(obs_time, mean_activity, col = device)) +
+        geom_path(alpha = 0.5) +
+        geom_point(size = 1.5) +
+        x_datetime +
+        labs(title = "Mean 24h activity per tag",
+             x = NULL, y = "24h active (%)") +
         theme_bat
     }
 
@@ -591,10 +645,29 @@ make_diagnostic_plots <- function(
         x_datetime +
         labs(title = sprintf("Raw VeDBA per tag — time-corrected  [y: %s]",
                              ifelse(free_y_raw, "free per tag", "shared")),
-             x = NULL, y = "VeDBA (m/s\u00b2)") +
+             x = NULL, y = vedba_ylab) +
         theme_bat
 
       plots <- c(plots, make_pages(p5_base, "raw_vedba"))
+    }
+
+    # \u2500\u2500 P5b: 24h activity (TinyFox) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+    if (has_activity) {
+      act <- dt[!is.na(activity_pct)]
+      act[, obs_time := datetime]
+      act <- add_segment_id(act, time_col = "obs_time")
+
+      p5b_base <-
+        ggplot(act, aes(obs_time, activity_pct, col = device,
+                        group = interaction(device, segment))) +
+        night_layer(night_rects) +
+        geom_path(alpha = 0.35, linewidth = 0.5) +
+        geom_point(size = 0.5, alpha = 0.7) +
+        x_datetime +
+        labs(title = "24h activity per tag", x = NULL, y = "24h active (%)") +
+        theme_bat
+
+      plots <- c(plots, make_pages(p5b_base, "raw_activity"))
     }
 
     # ── P6: Altitude from pressure — time-corrected, segmented

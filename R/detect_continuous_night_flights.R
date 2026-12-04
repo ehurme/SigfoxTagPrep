@@ -370,7 +370,7 @@ detect_continuous_night_flights <- function(
   # Clean output names
   bouts <- bout_summary %>%
     rename(
-      individual_local_identifier = .id,
+      !!id_col := .id,
       night_date = .night_date,
       bout_id = .bout_id
     )
@@ -381,7 +381,7 @@ detect_continuous_night_flights <- function(
     # and renaming onto an existing name errors with "Names must be unique"
     select(-any_of(c(id_col, time_col, tag_type_col))) %>%
     rename(
-      individual_local_identifier = .id,
+      !!id_col := .id,
       night_date = .night_date,
       bout_id = .bout_id,
       timestamp = .timestamp,
@@ -391,7 +391,7 @@ detect_continuous_night_flights <- function(
 
   night_summary <- night_summary %>%
     rename(
-      individual_local_identifier = .id,
+      !!id_col := .id,
       night_date = .night_date
     )
 

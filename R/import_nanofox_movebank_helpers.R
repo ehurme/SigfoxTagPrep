@@ -3592,9 +3592,9 @@ x[, keep, drop = FALSE]
       obj$year <- as.character(lubridate::year(obj$timestamp))
       obj$yday <- as.character(lubridate::yday(obj$timestamp))
       obj$season <- ifelse(
-        lubridate::month(obj$timestamp) > 7,
-        "Fall",
-        "Spring"
+        lubridate::month(obj$timestamp) < 7,
+        "Spring",
+        "Fall"
       )
       # Guarantee species on every output object (re-apply after row filtering).
       obj <- .fill_from_td(obj, "taxon_canonical_name", "species")

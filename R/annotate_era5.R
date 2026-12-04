@@ -796,11 +796,12 @@ annotate_era5_offsets <- function(
     data,
     era5_dir,
     offsets_days,
-    pressure_levels  = c(500, 600, 700, 800, 850, 900, 925, 950, 1000),
-    altitude_col     = NULL,
-    tag_pressure_col = NULL,
-    max_time_gap_hours = 3,
-    verbose = TRUE
+    pressure_levels      = c(500, 600, 700, 800, 850, 900, 925, 950, 1000),
+    altitude_col         = NULL,
+    tag_pressure_col     = NULL,
+    compute_wind_support = TRUE,
+    max_time_gap_hours   = 3,
+    verbose              = TRUE
 ) {
 
   stopifnot(inherits(data, "sf"))
@@ -828,7 +829,7 @@ annotate_era5_offsets <- function(
       pressure_levels      = pressure_levels,
       altitude_col         = altitude_col,
       tag_pressure_col     = tag_pressure_col,
-      compute_wind_support = (d == 0),
+      compute_wind_support = isTRUE(compute_wind_support) && (d == 0),
       max_time_gap_hours   = max_time_gap_hours,
       verbose              = verbose
     )
